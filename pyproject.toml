@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gguf2strata"
+version = "0.1.0"
+description = "One-command GGUF + LoRA to Strata pipeline (inspect, merge LoRAs, pack, configure, and serve)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = ["numpy>=1.24"]
+
+[project.scripts]
+gguf2strata = "gguf2strata.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["gguf2strata*"]

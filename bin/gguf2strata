@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve real directory of this script (even when invoked through a symlink in ~/.local/bin)
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+REPO_DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
+# Prefer Strata's bundled Python 3.12 (already ships numpy + gguf) so no virtualenv is needed.
+STRATA_ROOT="${STRATA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/strata}"
+PY_BIN=""
+
+if [[ -f "$STRATA_ROOT/components/control/active.json" ]]; then
+  ACTIVE_VER="$(sed -n 's/.*"folder"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STRATA_ROOT/components/control/active.json" | head -n1)"
+  if [[ -n "$ACTIVE_VER" && -x "$STRATA_ROOT/components/control/$ACTIVE_VER/python/bin/python3.12" ]]; then
+    PY_BIN="$STRATA_ROOT/components/control/$ACTIVE_VER/python/bin/python3.12"
+  fi
+fi
+
+if [[ -z "$PY_BIN" && -d "$STRATA_ROOT/components/control" ]]; then
+  for cand in "$STRATA_ROOT"/components/control/*/python/bin/python3.12 "$STRATA_ROOT"/components/control/*/python/bin/python3; do
+    if [[ -x "$cand" ]]; then
+      PY_BIN="$cand"
+      break
+    fi
+  done
+fi
+
+if [[ -z "$PY_BIN" ]]; then
+  PY_BIN="$(command -v python3)"
+fi
+
+export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY_BIN" -m gguf2strata.cli "$@"
