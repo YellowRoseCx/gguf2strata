@@ -134,6 +134,75 @@ def run_iq_pack(
     return pack_dir
 
 
+def pack_dflash2(
+    env: StrataEnv,
+    source: str | Path,
+    out_pack: str | Path,
+    *,
+    q4: bool = True,
+    q4_selector: bool = True,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Pack a DFlash2 Hugging Face folder (model.safetensors + config.json) into a Strata DF2P .pack file."""
+    src = Path(source).expanduser().resolve()
+    if src.is_dir():
+        st_path = src / "model.safetensors"
+        cfg_path = src / "config.json"
+    elif src.is_file() and src.suffix == ".safetensors":
+        st_path = src
+        cfg_path = src.parent / "config.json"
+    else:
+        raise FileNotFoundError(
+            f"Expected a directory with model.safetensors + config.json (or a .safetensors file): {src}"
+        )
+    if not st_path.is_file():
+        raise FileNotFoundError(f"model.safetensors not found at {st_path}")
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"config.json not found at {cfg_path}")
+
+    out = Path(out_pack).expanduser().resolve()
+    if out.is_dir() or str(out_pack).endswith(("/", "\\")):
+        out.mkdir(parents=True, exist_ok=True)
+        stem = slugify(st_path.parent.name) or "dflash2"
+        w_tag = "q4_0" if q4 else "q8_0"
+        s_tag = "selq4" if q4_selector else "selbf16"
+        out = out / f"{stem}.{w_tag}-{s_tag}.pack"
+    else:
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+    if progress_cb:
+        w_lbl = "Q4_0" if q4 else "Q8_0"
+        s_lbl = "Q4_0" if q4_selector else "BF16"
+        progress_cb(f"Packing DFlash2 ({w_lbl} weights, {s_lbl} selector) -> {out} ...")
+
+    # Call dflash2_pack.pack() directly so weights (q4_0/q8_0) and selector (q4_0/bf16) are independent.
+    helper = (
+        "import importlib.util, sys; "
+        "spec = importlib.util.spec_from_file_location('dflash2_pack', sys.argv[1]); "
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+        "mod.pack(sys.argv[2], sys.argv[3], sys.argv[4], q4=(sys.argv[5]=='1'), q4_selector=(sys.argv[6]=='1'))"
+    )
+    cmd = [
+        str(env.python_bin),
+        "-c",
+        helper,
+        str(env.tools_dir / "dflash2_pack.py"),
+        str(st_path),
+        str(cfg_path),
+        str(out),
+        "1" if q4 else "0",
+        "1" if q4_selector else "0",
+    ]
+    subprocess.run(cmd, check=True)
+
+    ensure_strata_on_syspath(env)
+    from strata_control import drafting  # type: ignore
+    if not drafting.custom_pack_ok(out):
+        raise RuntimeError(f"Packed DFlash2 file failed Strata custom_pack_ok validation: {out}")
+    target = drafting.pack_target(None, out)
+    return out, dict(target)
+
+
 @dataclass
 class ProfileSummary:
     alias: str
@@ -145,6 +214,8 @@ class ProfileSummary:
     pack_dir: Optional[str]
     ple_gguf: Optional[str]
     mtp_dir: Optional[str]
+    dflash2_pack: Optional[str]
+    drafting: str
     spec: Optional[str]
     vision_on: bool
     kv: Optional[str]
@@ -162,6 +233,39 @@ def _short_alias(profile_path: Path, cfg: dict[str, Any]) -> str:
     return stem
 
 
+def _summary_from_cfg(p: Path, cfg: dict[str, Any]) -> ProfileSummary:
+    args = [str(x) for x in cfg.get("args", [])]
+    df2_block = cfg.get("dflash2")
+    df2_pack = None
+    if isinstance(df2_block, dict) and df2_block.get("pack"):
+        df2_pack = str(df2_block["pack"])
+    elif isinstance(df2_block, str) and df2_block.strip():
+        df2_pack = df2_block.strip()
+    elif cfg.get("draft_model"):
+        df2_pack = str(cfg["draft_model"])
+    elif _get_arg(args, "--draft-model"):
+        df2_pack = _get_arg(args, "--draft-model")
+    return ProfileSummary(
+        alias=_short_alias(p, cfg),
+        model_name=str(cfg.get("model_name", p.stem)),
+        display_name=str(cfg.get("display_name", cfg.get("model_name", p.stem))),
+        base_family=str(cfg.get("base_family", "")),
+        profile_path=p,
+        native_gguf=_get_arg(args, "--native"),
+        pack_dir=_get_arg(args, "--pack"),
+        ple_gguf=_get_arg(args, "--ple-gguf"),
+        mtp_dir=_get_arg(args, "--mtp"),
+        dflash2_pack=df2_pack,
+        drafting=str(cfg.get("drafting", "")).lower(),
+        spec=_get_arg(args, "--spec"),
+        vision_on=("--vision" in args and isinstance(cfg.get("vision"), dict)),
+        kv=_get_arg(args, "--kv"),
+        max_context=_get_arg(args, "--max-context"),
+        port=int(cfg.get("port", 9931)),
+        custom=bool(cfg.get("custom", False)),
+    )
+
+
 def list_profiles(env: StrataEnv) -> list[ProfileSummary]:
     out: list[ProfileSummary] = []
     if not env.install_dir.is_dir():
@@ -173,26 +277,7 @@ def list_profiles(env: StrataEnv) -> list[ProfileSummary]:
             continue
         if not isinstance(cfg, dict) or "args" not in cfg:
             continue
-        args = [str(x) for x in cfg.get("args", [])]
-        out.append(
-            ProfileSummary(
-                alias=_short_alias(p, cfg),
-                model_name=str(cfg.get("model_name", p.stem)),
-                display_name=str(cfg.get("display_name", cfg.get("model_name", p.stem))),
-                base_family=str(cfg.get("base_family", "")),
-                profile_path=p,
-                native_gguf=_get_arg(args, "--native"),
-                pack_dir=_get_arg(args, "--pack"),
-                ple_gguf=_get_arg(args, "--ple-gguf"),
-                mtp_dir=_get_arg(args, "--mtp"),
-                spec=_get_arg(args, "--spec"),
-                vision_on=("--vision" in args and isinstance(cfg.get("vision"), dict)),
-                kv=_get_arg(args, "--kv"),
-                max_context=_get_arg(args, "--max-context"),
-                port=int(cfg.get("port", 9931)),
-                custom=bool(cfg.get("custom", False)),
-            )
-        )
+        out.append(_summary_from_cfg(p, cfg))
     return out
 
 
@@ -200,24 +285,7 @@ def resolve_profile(env: StrataEnv, ref: str) -> ProfileSummary:
     p = Path(ref).expanduser()
     if p.is_file() and p.suffix == ".json":
         cfg = json.loads(p.read_text(encoding="utf-8"))
-        args = [str(x) for x in cfg.get("args", [])]
-        return ProfileSummary(
-            alias=_short_alias(p, cfg),
-            model_name=str(cfg.get("model_name", p.stem)),
-            display_name=str(cfg.get("display_name", cfg.get("model_name", p.stem))),
-            base_family=str(cfg.get("base_family", "")),
-            profile_path=p,
-            native_gguf=_get_arg(args, "--native"),
-            pack_dir=_get_arg(args, "--pack"),
-            ple_gguf=_get_arg(args, "--ple-gguf"),
-            mtp_dir=_get_arg(args, "--mtp"),
-            spec=_get_arg(args, "--spec"),
-            vision_on=("--vision" in args and isinstance(cfg.get("vision"), dict)),
-            kv=_get_arg(args, "--kv"),
-            max_context=_get_arg(args, "--max-context"),
-            port=int(cfg.get("port", 9931)),
-            custom=bool(cfg.get("custom", False)),
-        )
+        return _summary_from_cfg(p, cfg)
 
     profiles = list_profiles(env)
     q = ref.strip().lower()
@@ -299,6 +367,10 @@ def import_model(
     loras: Optional[list[LoraSpec]] = None,
     ple_gguf: Optional[str | Path] = None,
     mtp: Optional[str | Path] = None,
+    dflash2: Optional[str | Path] = None,
+    draft_tap: Optional[str] = None,
+    dflash2_weights: str = "q4_0",
+    dflash2_selector: str = "q4_0",
     mmproj: Optional[str | Path] = None,
     port: int = 9931,
     max_context: int = 131072,
@@ -414,7 +486,7 @@ def import_model(
                 n_expert=hdr.expert_count or 256,
             )
 
-    # 6. Optional MTP packing
+    # 6. Optional MTP / DFlash2 packing
     mtp_rt_dir: Optional[Path] = None
     if mtp:
         mtp_rt_dir = pack_mtp_auto(
@@ -424,6 +496,24 @@ def import_model(
             arch=hdr.architecture,
             progress_cb=progress_cb,
         )
+
+    dflash2_pack_path: Optional[Path] = None
+    if dflash2:
+        dp = Path(dflash2).expanduser().resolve()
+        if dp.is_file() and dp.suffix == ".pack":
+            dflash2_pack_path = dp
+        else:
+            q4_w = (dflash2_weights == "q4_0")
+            q4_s = (dflash2_selector == "q4_0")
+            s_tag = "selq4" if q4_s else "selbf16"
+            dflash2_pack_path, _ = pack_dflash2(
+                env,
+                dp,
+                work_dir / "dflash2" / f"{slug}-dflash2.{dflash2_weights}-{s_tag}.pack",
+                q4=q4_w,
+                q4_selector=q4_s,
+                progress_cb=progress_cb,
+            )
 
     # 7. Assemble engine args
     args: list[str] = [
@@ -519,6 +609,14 @@ def import_model(
         cfg["vision"] = vision_block
     if hdr.architecture == "qwen4exp" and mtp_rt_dir:
         cfg["qwen4_mtp_spec"] = int(spec)
+    if dflash2_pack_path:
+        tap = draft_tap or ("block-input" if hdr.architecture == "qwen4exp" else "output")
+        cfg["drafting"] = "dflash2"
+        cfg["dflash2"] = {
+            "pack": str(dflash2_pack_path),
+            "family": "qwen4" if hdr.architecture == "qwen4exp" else base_family,
+            "tap": tap,
+        }
 
     profile_path.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
     if progress_cb:
@@ -686,12 +784,69 @@ def _find_default_loop_adapter(cfg: dict[str, Any]) -> Optional[Path]:
     return None
 
 
+def _find_default_dflash2_pack(cfg: dict[str, Any]) -> Optional[Path]:
+    """Auto-discover a DF2P .pack file from the profile or nearby prepared dflash2/ folders."""
+    block = cfg.get("dflash2")
+    if isinstance(block, dict) and block.get("pack") and Path(str(block["pack"])).is_file():
+        return Path(str(block["pack"]))
+    if isinstance(block, str) and Path(block).is_file():
+        return Path(block)
+    if cfg.get("draft_model") and Path(str(cfg["draft_model"])).is_file():
+        return Path(str(cfg["draft_model"]))
+    args = [str(x) for x in cfg.get("args", [])]
+    from_arg = _get_arg(args, "--draft-model")
+    if from_arg and Path(from_arg).is_file():
+        return Path(from_arg)
+
+    search_dirs: list[Path] = []
+    for flag in ("--expert-profile", "--mtp", "--native", "--ple-gguf"):
+        val = _get_arg(args, flag)
+        if val:
+            vp = Path(val)
+            d = vp if vp.is_dir() else vp.parent
+            for cand_dir in (d / "dflash2", d, d.parent / "dflash2", d.parent):
+                if cand_dir.is_dir() and cand_dir not in search_dirs:
+                    search_dirs.append(cand_dir)
+
+    for d in search_dirs:
+        matches = sorted(d.glob("*.pack"))
+        if matches:
+            return matches[0]
+    return None
+
+
+def _strip_dflash2_cfg(cfg: dict[str, Any]) -> None:
+    cfg.pop("dflash2", None)
+    cfg.pop("draft_model", None)
+    cfg.pop("draft_tap", None)
+    for key in ("args", "args_written", "user_args"):
+        if isinstance(cfg.get(key), list):
+            a = cfg[key]
+            for fl in (
+                "--draft", "--draft-model", "--draft-conf", "--draft-fallback",
+                "--draft-cap", "--draft-rule", "--draft-tap", "--mtp-draft-vocab",
+            ):
+                a = _strip_flag(a, fl, has_val=True)
+            cfg[key] = a
+
+
+def _strip_loop_cfg(cfg: dict[str, Any]) -> None:
+    cfg.pop("qwen4_loop", None)
+    for key in ("args", "args_written"):
+        if isinstance(cfg.get(key), list):
+            a = cfg[key]
+            for fl in ("--loop-adapter", "--loop-passes", "--loop-coda", "--loop-cd-omega"):
+                a = _strip_flag(a, fl, has_val=True)
+            cfg[key] = a
+
+
 def serve_profile(
     env: StrataEnv,
     ref: str,
     *,
     port: Optional[int] = None,
     host: Optional[str] = None,
+    vram_reserve_mib: Optional[int] = None,
     vision: Optional[bool] = None,
     min_tokens: Optional[int] = None,
     max_tokens: Optional[int] = None,
@@ -706,6 +861,11 @@ def serve_profile(
     loop_passes: Optional[int] = None,
     loop_coda: Optional[str] = None,
     loop_cd_omega: Optional[float] = None,
+    dflash2: Optional[bool] = None,
+    dflash2_pack: Optional[str] = None,
+    draft_tap: Optional[str] = None,
+    draft_conf: Optional[float] = None,
+    draft_vocab: Optional[str] = None,
     extra_args: Optional[list[str]] = None,
 ) -> int:
     prof = resolve_profile(env, ref)
@@ -713,6 +873,10 @@ def serve_profile(
     if host:
         passthrough = ["--host", host] + passthrough
 
+    mtp_requested = (
+        (mtp is not None and mtp.lower() not in ("off", "none", "false"))
+        or spec_min_p is not None
+    )
     loop_requested = (
         loop is True
         or loop_adapter is not None
@@ -720,13 +884,35 @@ def serve_profile(
         or loop_coda is not None
         or loop_cd_omega is not None
     )
+    dflash2_requested = (
+        dflash2 is True
+        or dflash2_pack is not None
+        or draft_tap is not None
+        or draft_conf is not None
+        or draft_vocab is not None
+    )
+    active_modes = [
+        name
+        for name, on in (
+            ("MTP", mtp_requested),
+            ("DFlash2", dflash2_requested),
+            ("Loop", loop_requested),
+        )
+        if on
+    ]
+    if len(active_modes) > 1:
+        raise ValueError(
+            f"Conflicting decoding modes requested together ({' + '.join(active_modes)}); "
+            "MTP, DFlash2, and Loop are mutually exclusive."
+        )
 
     has_override = any(
         v is not None
         for v in (
-            port, vision, min_tokens, max_tokens, mtp, spec, spec_min_p,
+            port, vram_reserve_mib, vision, min_tokens, max_tokens, mtp, spec, spec_min_p,
             kv, max_context, kv_resident, loop, loop_adapter, loop_passes,
-            loop_coda, loop_cd_omega,
+            loop_coda, loop_cd_omega, dflash2, dflash2_pack, draft_tap,
+            draft_conf, draft_vocab,
         )
     )
 
@@ -737,6 +923,11 @@ def serve_profile(
     cfg = json.loads(prof.profile_path.read_text(encoding="utf-8"))
     if port is not None:
         cfg["port"] = int(port)
+
+    if vram_reserve_mib is not None:
+        for key in ("args", "args_written"):
+            if isinstance(cfg.get(key), list):
+                cfg[key] = _set_arg(cfg[key], "--vram-reserve-mib", int(vram_reserve_mib))
 
     if vision is False:
         cfg.pop("vision", None)
@@ -757,7 +948,13 @@ def serve_profile(
                 if isinstance(cfg.get(key), list) and "--vision" not in cfg[key]:
                     cfg[key].append("--vision")
 
+    if dflash2 is False:
+        _strip_dflash2_cfg(cfg)
+        if str(cfg.get("drafting", "")).lower() == "dflash2":
+            cfg["drafting"] = "mtp" if _get_arg([str(x) for x in cfg.get("args", [])], "--mtp") else "off"
+
     if mtp is not None:
+        _strip_dflash2_cfg(cfg)
         if mtp.lower() in ("off", "none", "false"):
             cfg["mtp"] = False
             cfg["drafting"] = "off"
@@ -768,9 +965,12 @@ def serve_profile(
                     if cfg.get("arch") == "qwen4exp_q4_lite":
                         a = _set_arg(a, "--spec", 2)
                     cfg[key] = a
+        elif mtp.lower() in ("on", "true", "default"):
+            cfg["mtp"] = True
+            cfg["drafting"] = "mtp"
         else:
             cfg["mtp"] = True
-            cfg["drafting"] = "on"
+            cfg["drafting"] = "mtp"
             for key in ("args", "args_written"):
                 if isinstance(cfg.get(key), list):
                     cfg[key] = _set_arg(cfg[key], "--mtp", mtp)
@@ -805,16 +1005,42 @@ def serve_profile(
                 else:
                     cfg[key] = _set_arg(cfg[key], "--kv-resident", int(kv_resident))
 
+    if dflash2_requested:
+        _strip_loop_cfg(cfg)
+        pack_path = Path(dflash2_pack).expanduser().resolve() if dflash2_pack else _find_default_dflash2_pack(cfg)
+        if not pack_path or not pack_path.is_file():
+            raise FileNotFoundError(
+                "Could not locate a DFlash2 .pack file. "
+                "Pack one with `gguf2strata pack-dflash2 <dir> --out <file.pack>` or pass --dflash2-pack PATH."
+            )
+        is_qwen4 = cfg.get("arch") == "qwen4exp_q4_lite" or "qwen4" in str(cfg.get("base_family", "")).lower()
+        existing_block = cfg.get("dflash2") if isinstance(cfg.get("dflash2"), dict) else {}
+        tap = draft_tap or existing_block.get("tap") or ("block-input" if is_qwen4 else "output")
+        cfg["drafting"] = "dflash2"
+        cfg["dflash2"] = {
+            "pack": str(pack_path),
+            "family": "qwen4" if is_qwen4 else str(cfg.get("base_family", "custom")),
+            "tap": tap,
+        }
+        # Strata's drafting.apply() respects user_args for explicit --spec / --draft-conf / --mtp-draft-vocab overrides
+        uargs = [str(x) for x in cfg.get("user_args") or []]
+        if spec is not None:
+            uargs = _set_arg(uargs, "--spec", int(spec))
+        if draft_conf is not None:
+            uargs = _set_arg(uargs, "--draft-conf", f"{draft_conf:g}")
+        if draft_vocab is not None:
+            uargs = _set_arg(uargs, "--mtp-draft-vocab", str(Path(draft_vocab).expanduser().resolve()))
+        if uargs:
+            cfg["user_args"] = uargs
+    elif str(cfg.get("drafting", "")).lower() == "dflash2" and spec is not None:
+        # Preserve --spec override even when DFlash2 was already saved in the profile
+        uargs = [str(x) for x in cfg.get("user_args") or []]
+        cfg["user_args"] = _set_arg(uargs, "--spec", int(spec))
+
     if loop is False:
-        cfg.pop("qwen4_loop", None)
-        for key in ("args", "args_written"):
-            if isinstance(cfg.get(key), list):
-                a = _strip_flag(cfg[key], "--loop-adapter", has_val=True)
-                a = _strip_flag(a, "--loop-passes", has_val=True)
-                a = _strip_flag(a, "--loop-coda", has_val=True)
-                a = _strip_flag(a, "--loop-cd-omega", has_val=True)
-                cfg[key] = a
+        _strip_loop_cfg(cfg)
     elif loop_requested:
+        _strip_dflash2_cfg(cfg)
         adapter_path = Path(loop_adapter).expanduser().resolve() if loop_adapter else _find_default_loop_adapter(cfg)
         if not adapter_path or not adapter_path.is_file():
             raise FileNotFoundError(
