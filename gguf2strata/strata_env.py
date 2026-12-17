@@ -23,6 +23,7 @@ class StrataEnv:
     tools_dir: Path            # e.g. .../tools
     default_engine_dir: Optional[Path]    # .../components/engine/<ver>
     q4_lite_engine_dir: Optional[Path]    # .../components/shapes/q4_lite/engine/<ver>
+    hy4_engine_dir: Optional[Path]        # .../components/shapes/hy4/engine/<ver>
     backend: str               # "hip" | "cuda" | "metal" | "vulkan" | "cpu"
     is_amd_rx6000: bool
 
@@ -133,7 +134,8 @@ def discover_strata(data_root: Optional[Path] = None) -> StrataEnv:
 
     default_engine_dir = _resolve_active_dir(comp / "engine")
     q4_lite_engine_dir = _resolve_active_dir(comp / "shapes" / "q4_lite" / "engine")
-    backend, is_rx6000 = _infer_backend(q4_lite_engine_dir, default_engine_dir)
+    hy4_engine_dir = _resolve_active_dir(comp / "shapes" / "hy4" / "engine")
+    backend, is_rx6000 = _infer_backend(q4_lite_engine_dir, hy4_engine_dir, default_engine_dir)
 
     install_dir = root / "install"
     install_dir.mkdir(parents=True, exist_ok=True)
@@ -148,6 +150,7 @@ def discover_strata(data_root: Optional[Path] = None) -> StrataEnv:
         tools_dir=control_dir / "tools",
         default_engine_dir=default_engine_dir,
         q4_lite_engine_dir=q4_lite_engine_dir,
+        hy4_engine_dir=hy4_engine_dir,
         backend=backend,
         is_amd_rx6000=is_rx6000,
     )
@@ -168,6 +171,7 @@ def format_env_summary(env: StrataEnv) -> str:
         f"Backend:          {env.backend}" + (" (AMD RX 6000 / RDNA2)" if env.is_amd_rx6000 else ""),
         f"Default engine:   {env.default_engine_dir or 'not installed'}",
         f"Qwen4 engine:     {env.q4_lite_engine_dir or 'not installed'}",
+        f"Hy4 engine:       {env.hy4_engine_dir or 'not installed'}",
         f"Profiles dir:     {env.install_dir}",
         f"Host platform:    {platform.system()} {platform.machine()}",
     ]

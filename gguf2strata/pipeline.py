@@ -22,6 +22,13 @@ from .gguf_inspect import (
     find_shards,
     read_gguf_header,
 )
+from .hy4_convert import (
+    build_engram_meta_from_gguf,
+    export_hy4_tokenizer_from_gguf,
+    pack_hy4_engram,
+    pack_hy4_model,
+    pack_hy4_vision,
+)
 from .lora_merge import LoraSpec, MergeReport, merge_loras_into_gguf
 from .mtp_pack import pack_mtp_auto
 from .strata_env import StrataEnv, ensure_strata_on_syspath
@@ -258,7 +265,7 @@ def _summary_from_cfg(p: Path, cfg: dict[str, Any]) -> ProfileSummary:
         dflash2_pack=df2_pack,
         drafting=str(cfg.get("drafting", "")).lower(),
         spec=_get_arg(args, "--spec"),
-        vision_on=("--vision" in args and isinstance(cfg.get("vision"), dict)),
+        vision_on=("--vision" in args and (isinstance(cfg.get("vision"), dict) or _get_arg(args, "--vision") is not None)),
         kv=_get_arg(args, "--kv"),
         max_context=_get_arg(args, "--max-context"),
         port=int(cfg.get("port", 9931)),
@@ -358,6 +365,282 @@ class ImportResult:
     merge_report: Optional[MergeReport]
 
 
+def _is_ssd_mount(path: Path) -> bool:
+    """Best-effort check whether `path` sits on a non-rotational SSD/NVMe (True) vs spinning HDD (False)."""
+    try:
+        st = os.stat(path)
+        maj, minor = os.major(st.st_dev), os.minor(st.st_dev)
+        dev_sys = Path(f"/sys/dev/block/{maj}:{minor}")
+        # Partition devices have a parent block device with queue/rotational
+        for cand in (dev_sys / "queue" / "rotational", dev_sys.resolve().parent / "queue" / "rotational"):
+            if cand.is_file():
+                return cand.read_text().strip() == "0"
+    except OSError:
+        pass
+    return "nvme" in str(path).lower() or "ssd" in str(path).lower() or "optane" in str(path).lower()
+
+
+def _pick_hy4_trunk_storage(
+    work_dir: Path,
+    shard1_resolved: Path,
+    slug: str,
+    explicit_trunk_dir: Optional[str | Path],
+    need_bytes: int = 75_000_000_000,
+) -> tuple[Path, bool]:
+    """Choose where to store the ~65 GB main .strata file; returns (real_file_path, needs_symlink).
+    Always prefers non-rotational NVMe/SSD mounts over spinning HDDs."""
+    if explicit_trunk_dir:
+        base = Path(explicit_trunk_dir).expanduser().resolve() / slug
+        base.mkdir(parents=True, exist_ok=True)
+        return base / f"{slug}.strata", (base.resolve() != work_dir.resolve())
+
+    # If work_dir has enough space for the main .strata file (after Engram is already written), keep it together
+    if shutil.disk_usage(work_dir).free >= need_bytes:
+        return work_dir / f"{slug}.strata", False
+
+    # Build candidate list: shard1's own mount first, then other /mnt/* mounts
+    candidates: list[tuple[bool, Path]] = []  # (is_shard1_mount, target_dir)
+    p = shard1_resolved.parent
+    while p != p.parent and not os.path.ismount(p):
+        p = p.parent
+    if os.path.ismount(p) and p != Path("/"):
+        candidates.append((True, p / "AI" / "strata-hy4" / slug))
+    mnt = Path("/mnt")
+    if mnt.is_dir():
+        for d in sorted(mnt.iterdir()):
+            if d.is_dir() and os.path.ismount(d):
+                cand = d / "AI" / "strata-hy4" / slug
+                if all(cand != existing for _, existing in candidates):
+                    candidates.append((False, cand))
+
+    # Rank: (is_ssd, is_nvme_name, is_shard1_mount, free_bytes) so SSD/NVMe ALWAYS beats HDD!
+    best: Optional[tuple[tuple[int, int, int, int], Path]] = None
+    for is_s1, cand in candidates:
+        probe = cand
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            free_b = shutil.disk_usage(probe).free
+        except OSError:
+            continue
+        if free_b < need_bytes:
+            continue
+        ssd = 1 if _is_ssd_mount(probe) else 0
+        nvme = 1 if ("nvme" in str(probe).lower() or "optane" in str(probe).lower()) else 0
+        key = (ssd, nvme, 1 if is_s1 else 0, free_b)
+        if best is None or key > best[0]:
+            best = (key, cand)
+
+    if best is not None:
+        best[1].mkdir(parents=True, exist_ok=True)
+        return best[1] / f"{slug}.strata", True
+
+    raise OSError(
+        f"Not enough free space in {work_dir} ({shutil.disk_usage(work_dir).free / 1e9:.1f} GB free) "
+        f"or fallback drives for the ~67 GB main Hy4-Flash .strata file. Pass --hy4-trunk-dir PATH."
+    )
+
+
+def _import_hy4_flash(
+    env: StrataEnv,
+    src_unres: Path,
+    hdr,
+    family: dict[str, Any],
+    *,
+    name: str,
+    slug: str,
+    model_name: str,
+    profile_path: Path,
+    work_dir: Path,
+    ple_gguf: Optional[str | Path],
+    mmproj: Optional[str | Path],
+    dfly2: Optional[str | Path],
+    hy4_expert_code: str,
+    hy4_trunk_dir: Optional[str | Path],
+    port: int,
+    max_context: int,
+    kv: str,
+    allowed_hosts: Optional[list[str]],
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    min_p: float,
+    repetition_penalty: float,
+    overwrite: bool,
+    progress_cb: Optional[Callable[[str], None]],
+) -> ImportResult:
+    if not env.hy4_engine_dir:
+        raise RuntimeError(
+            "Strata's `strata-hy4` shape engine is not installed under "
+            f"{env.data_root / 'components' / 'shapes' / 'hy4' / 'engine'}. "
+            "Install `strata-hy4` (e.g. via Strata update or release archive) and re-run."
+        )
+
+    shards = find_shards(src_unres)
+    missing_shards = [s for s in shards if not s.is_file()]
+    if missing_shards:
+        raise FileNotFoundError(f"Missing Hy4-Flash model shard(s): {', '.join(str(s) for s in missing_shards)}")
+
+    shard1 = shards[0]
+    shard2: Optional[Path] = Path(ple_gguf).expanduser().absolute() if ple_gguf else find_ple_shard(shards)
+    if shard2 is None or not shard2.is_file():
+        raise FileNotFoundError(
+            "Could not find Hy4-Flash Engram shard (shard 2 holding per_layer_token_embd.weight). "
+            "Place shard 2 beside shard 1 with matching prefix or pass --ple-gguf PATH."
+        )
+
+    # Auto-detect sibling DFly2 drafter GGUF if not explicitly supplied
+    dfly2_path: Optional[Path] = None
+    if dfly2:
+        dfly2_path = Path(dfly2).expanduser().resolve()
+        if not dfly2_path.is_file():
+            raise FileNotFoundError(f"DFly2 drafter file not found: {dfly2_path}")
+    else:
+        for cand in sorted(src_unres.parent.glob("*.dfly2")):
+            if cand.is_file():
+                dfly2_path = cand.resolve()
+                if progress_cb:
+                    progress_cb(f"Auto-detected DFly2 drafter -> {cand.name}")
+                break
+
+    if progress_cb:
+        progress_cb(f"Reading full GGUF metadata & tokenizer from {shard1.name} ...")
+    full_hdr = read_gguf_header(shard1, skip_large_arrays=False)
+    engram_meta = build_engram_meta_from_gguf(full_hdr.metadata)
+
+    # 1. Export Strata serve tokenizer directory
+    tok_dir, chat_template = export_hy4_tokenizer_from_gguf(full_hdr.metadata, work_dir / "tokenizer")
+    if progress_cb:
+        progress_cb(f"Exported Hy4-Flash tokenizer -> {tok_dir}")
+
+    # 2. Pack Engram shard into work_dir (keeps random 4K Engram I/O on fast SSD / Optane!)
+    engram_strata = work_dir / "Hy4-Flash-Engram-Q8.strata"
+    engram_strata, engram_sec4_sha = pack_hy4_engram(
+        engram_meta,
+        shard2,
+        engram_strata,
+        overwrite=overwrite,
+        progress_cb=progress_cb,
+    )
+
+    # 3. Pack Vision shard if --mmproj provided
+    vision_strata: Optional[Path] = None
+    mmproj_path: Optional[Path] = None
+    if mmproj:
+        mmproj_path = Path(mmproj).expanduser().resolve()
+        if not mmproj_path.is_file():
+            raise FileNotFoundError(f"mmproj GGUF not found: {mmproj_path}")
+        vision_strata = pack_hy4_vision(
+            mmproj_path,
+            work_dir / "Hy4-Flash-Vision.strata",
+            overwrite=overwrite,
+            progress_cb=progress_cb,
+        )
+
+    # 4. Pick storage for main .strata file (spills cleanly to large NVMe + symlinks back if work_dir is tight)
+    model_strata_real, needs_link = _pick_hy4_trunk_storage(
+        work_dir, shard1.resolve(), slug, hy4_trunk_dir
+    )
+    if needs_link and progress_cb:
+        progress_cb(
+            f"Note: {work_dir} has {shutil.disk_usage(work_dir).free/1e9:.1f} GB free after Engram; "
+            f"placing main .strata at {model_strata_real} and symlinking into {work_dir}"
+        )
+
+    pack_hy4_model(
+        shard1,
+        full_hdr.metadata,
+        engram_strata,
+        engram_meta,
+        engram_sec4_sha,
+        model_strata_real,
+        dfly2_path=dfly2_path,
+        expert_code=hy4_expert_code,
+        chat_template=chat_template,
+        overwrite=overwrite,
+        progress_cb=progress_cb,
+    )
+
+    model_strata_link = work_dir / f"{slug}.strata"
+    if needs_link:
+        if model_strata_link.is_symlink() or model_strata_link.exists():
+            model_strata_link.unlink()
+        model_strata_link.symlink_to(model_strata_real)
+
+    # 5. Assemble strata-hy4 engine args & profile JSON (exact adopt.py / hy4_kind.py schema)
+    args: list[str] = [
+        "--native", str(model_strata_real),
+        "--engram", str(engram_strata),
+        "--max-context", str(max_context),
+        "--kv", str(kv),
+        "--session-reuse", "1",
+    ]
+    if vision_strata is not None:
+        args.extend(["--vision", str(vision_strata)])
+
+    cfg: dict[str, Any] = {
+        "exe": family["exe"],
+        "arch": family["arch"],
+        "args": list(args),
+        "cwd": str(env.control_dir),
+        "tokenizer": str(tok_dir),
+        "model_name": model_name,
+        "log": str(env.install_dir / f"strata-{model_name}.log"),
+        "lib_dirs": [],
+        "port": int(port),
+        "drafting": "dfly2" if dfly2_path else "off",
+        "effort": "xhigh",
+        "thinking": "on",
+        "ui_thinking_written": "on",
+        "answer_room": False,
+        "sampling": {
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": (64 if top_k <= 0 else min(64, int(top_k))),
+            "min_p": min_p,
+            "repetition_penalty": repetition_penalty,
+        },
+        "backend": env.backend,
+        "own_gguf_dir": str(work_dir),
+        "own_gguf_files": {
+            "shard1": str(model_strata_real),
+            "shard2": str(engram_strata),
+            **({"vision": str(vision_strata)} if vision_strata else {}),
+            **({"source_shard1": str(shard1)} if shard1 else {}),
+            **({"source_shard2": str(shard2)} if shard2 else {}),
+            **({"source_mmproj": str(mmproj_path)} if mmproj_path else {}),
+            **({"source_dfly2": str(dfly2_path)} if dfly2_path else {}),
+        },
+        "gpu": 0,
+        "gpus_asked": True,
+        "shape_title": family["shape_title"],
+        "custom": True,
+        "display_name": name,
+        "base_family": family["base_family"],
+        "base_model": "custom",
+        "custom_bytes": model_strata_real.stat().st_size,
+        "custom_source": str(work_dir),
+        "args_written": list(args),
+        "state_epoch": 1,
+    }
+    if allowed_hosts:
+        cfg["allowed_hosts"] = list(allowed_hosts)
+
+    profile_path.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
+    if progress_cb:
+        progress_cb(f"Wrote Strata profile -> {profile_path}")
+
+    return ImportResult(
+        profile_path=profile_path,
+        alias=slug,
+        model_name=model_name,
+        model_gguf=model_strata_real,
+        pack_dir=work_dir,
+        mtp_dir=None,
+        merge_report=None,
+    )
+
+
 def import_model(
     env: StrataEnv,
     gguf_path: str | Path,
@@ -372,6 +655,9 @@ def import_model(
     dflash2_weights: str = "q4_0",
     dflash2_selector: str = "q4_0",
     mmproj: Optional[str | Path] = None,
+    dfly2: Optional[str | Path] = None,
+    hy4_expert_code: str = "auto",
+    hy4_trunk_dir: Optional[str | Path] = None,
     port: int = 9931,
     max_context: int = 131072,
     kv: str = "fp16",
@@ -395,9 +681,11 @@ def import_model(
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> ImportResult:
     """Import any Strata-supported GGUF (with optional LoRAs, MTP, and vision) into a ready-to-serve profile."""
-    src = Path(gguf_path).expanduser().resolve()
-    if not src.is_file():
-        raise FileNotFoundError(f"Model GGUF not found: {src}")
+    # Preserve symlink folder for multi-shard / sibling discovery
+    src_unres = Path(gguf_path).expanduser().absolute()
+    if not src_unres.is_file():
+        raise FileNotFoundError(f"Model GGUF not found: {src_unres}")
+    src = src_unres.resolve()
 
     hdr = read_gguf_header(src)
     if hdr.is_lora:
@@ -422,11 +710,45 @@ def import_model(
             f"Profile already exists at {profile_path}. Pick another --name or pass --overwrite."
         )
 
-    work_dir = Path(out_dir).expanduser().resolve() / slug if out_dir else (src.parent / f"strata-{slug}")
+    work_dir = Path(out_dir).expanduser().resolve() / slug if out_dir else (src_unres.parent / f"strata-{slug}")
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Discover shards & PLE shard
-    shards = find_shards(src)
+    # Dedicated Hy4-Flash (.strata v1.0) pipeline for strata-hy4 (works on AMD HIP / CUDA / SYCL / Metal)
+    if hdr.architecture == "hy_v4_flash":
+        if loras:
+            raise ValueError("LoRA merging during Hy4-Flash .strata conversion is not yet supported; merge LoRA into GGUF first.")
+        return _import_hy4_flash(
+            env,
+            src_unres,
+            hdr,
+            family,
+            name=name,
+            slug=slug,
+            model_name=model_name,
+            profile_path=profile_path,
+            work_dir=work_dir,
+            ple_gguf=ple_gguf,
+            mmproj=mmproj,
+            dfly2=dfly2,
+            hy4_expert_code=hy4_expert_code,
+            hy4_trunk_dir=hy4_trunk_dir,
+            port=port,
+            max_context=max_context,
+            kv=kv,
+            allowed_hosts=allowed_hosts,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            overwrite=overwrite,
+            progress_cb=progress_cb,
+        )
+
+    # 1. Discover shards & PLE shard (preserve symlink parent if present)
+    shards = find_shards(src_unres)
+    if any(not s.is_file() for s in shards):
+        shards = find_shards(src)
     missing_shards = [s for s in shards if not s.is_file()]
     if missing_shards:
         raise FileNotFoundError(f"Missing model shard(s): {', '.join(str(s) for s in missing_shards)}")
@@ -577,7 +899,7 @@ def import_model(
         "sampling": {
             "temperature": temperature,
             "top_p": top_p,
-            "top_k": top_k,
+            "top_k": (64 if top_k <= 0 else min(64, int(top_k))),
             "min_p": min_p,
             "repetition_penalty": repetition_penalty,
         },
@@ -921,10 +1243,11 @@ def serve_profile(
         os.execv(str(env.strata_bin), cmd)
 
     cfg = json.loads(prof.profile_path.read_text(encoding="utf-8"))
+    is_hy4 = (cfg.get("arch") == "hy4flash" or str(cfg.get("exe") or "") == "component:strata-hy4")
     if port is not None:
         cfg["port"] = int(port)
 
-    if vram_reserve_mib is not None:
+    if vram_reserve_mib is not None and not is_hy4:
         for key in ("args", "args_written"):
             if isinstance(cfg.get(key), list):
                 cfg[key] = _set_arg(cfg[key], "--vram-reserve-mib", int(vram_reserve_mib))
@@ -933,8 +1256,8 @@ def serve_profile(
         cfg.pop("vision", None)
         for key in ("args", "args_written"):
             if isinstance(cfg.get(key), list):
-                cfg[key] = _strip_flag(cfg[key], "--vision", has_val=False)
-    elif vision is True or min_tokens is not None or max_tokens is not None:
+                cfg[key] = _strip_flag(cfg[key], "--vision", has_val=is_hy4)
+    elif (vision is True or min_tokens is not None or max_tokens is not None) and not is_hy4:
         v = cfg.get("vision") or {}
         if min_tokens is not None:
             v["min_tokens"] = int(min_tokens)
@@ -949,11 +1272,16 @@ def serve_profile(
                     cfg[key].append("--vision")
 
     if dflash2 is False:
-        _strip_dflash2_cfg(cfg)
-        if str(cfg.get("drafting", "")).lower() == "dflash2":
-            cfg["drafting"] = "mtp" if _get_arg([str(x) for x in cfg.get("args", [])], "--mtp") else "off"
+        if is_hy4:
+            cfg["drafting"] = "off"
+        else:
+            _strip_dflash2_cfg(cfg)
+            if str(cfg.get("drafting", "")).lower() == "dflash2":
+                cfg["drafting"] = "mtp" if _get_arg([str(x) for x in cfg.get("args", [])], "--mtp") else "off"
 
-    if mtp is not None:
+    if mtp is not None and is_hy4:
+        cfg["drafting"] = "off" if mtp.lower() in ("off", "none", "false") else "dfly2"
+    elif mtp is not None:
         _strip_dflash2_cfg(cfg)
         if mtp.lower() in ("off", "none", "false"):
             cfg["mtp"] = False
@@ -997,7 +1325,7 @@ def serve_profile(
             if isinstance(cfg.get(key), list):
                 cfg[key] = _set_arg(cfg[key], "--max-context", int(max_context))
 
-    if kv_resident is not None:
+    if kv_resident is not None and not is_hy4:
         for key in ("args", "args_written"):
             if isinstance(cfg.get(key), list):
                 if kv_resident <= 0:

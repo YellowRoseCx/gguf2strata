@@ -45,6 +45,7 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
     35: ("TQ2_0", 66, 256),
     39: ("MXFP4", 17, 32),
     42: ("Q2_0", 18, 64),
+    43: ("F8_E4M3", 1, 1),
 }
 
 # Scalar GGUF metadata value types -> struct format
@@ -103,6 +104,15 @@ ARCH_TO_STRATA: dict[str, dict[str, Any]] = {
         "arch": None,
         "needs_native_dense_gguf": False,
         "supports_split_trunk": False,
+    },
+    "hy_v4_flash": {
+        "base_family": "hy4-flash",
+        "shape_title": "Tencent Hy4-Flash",
+        "exe": "component:strata-hy4",
+        "arch": "hy4flash",
+        "needs_native_dense_gguf": False,
+        "supports_split_trunk": False,
+        "uses_strata_pack": True,
     },
 }
 

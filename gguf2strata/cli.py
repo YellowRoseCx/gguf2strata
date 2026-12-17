@@ -188,6 +188,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
         vis = "on" if pr.vision_on else "off"
         if pr.drafting == "dflash2" and pr.dflash2_pack:
             draft = "df2"
+        elif pr.drafting == "dfly2":
+            draft = "dfly2"
         elif pr.mtp_dir and pr.drafting != "off":
             draft = f"mtp{pr.spec or ''}"
         else:
@@ -261,6 +263,9 @@ def _cmd_import(args: argparse.Namespace) -> int:
         dflash2_weights=args.dflash2_weights,
         dflash2_selector=args.dflash2_selector,
         mmproj=args.mmproj,
+        dfly2=args.dfly2,
+        hy4_expert_code=args.hy4_expert_code,
+        hy4_trunk_dir=args.hy4_trunk_dir,
         port=args.port,
         max_context=args.ctx,
         kv=args.kv,
@@ -517,6 +522,9 @@ def build_parser() -> _FullHelpParser:
     g_comp.add_argument("--mmproj", default=None, help="Vision mmproj GGUF file")
     g_comp.add_argument("--mtp", default=None, help="MTP draft GGUF (BF16 or Q8_0) or existing mtp-rt folder")
     g_comp.add_argument("--dflash2", default=None, help="DFlash2 .pack file OR HF folder (model.safetensors + config.json) to pack")
+    g_comp.add_argument("--dfly2", default=None, help="Hy4-Flash DFly2 drafter GGUF (auto-detected if *.dfly2 sits beside shard 1)")
+    g_comp.add_argument("--hy4-expert-code", default="auto", choices=["auto", "s2", "s3", "s4", "s5", "s6", "s8"], help="Hy4-Flash .strata expert codec (default: auto matches source IQ3->S3_K, IQ4->S4_K)")
+    g_comp.add_argument("--hy4-trunk-dir", default=None, help="Alternate directory for the large main Hy4 .strata file (symlinked into --out-dir when space is split across drives)")
 
     g_lora = sp.add_argument_group("LoRA Merge (optional)")
     g_lora.add_argument("--lora", action="append", default=None, help="LoRA GGUF path (or path:scale); repeatable")
